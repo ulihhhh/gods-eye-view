@@ -3,10 +3,11 @@
 // Pure function — no viewer/DOM needed; imported directly.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mapAnalystRecord } from './firmsHeatmap.js';
+import { mapAnalystRecord } from '../testSupport/firmsLayer.mjs';
 import { fireDetectionKey } from './firmsLabels.js';
 import { createQueries } from '../layers/firms/queries.js';
-import { describeEntity, findRecord, nearbyForLayer, viewSummaryForLayer } from './entityContext.js';
+import { createModel } from '../layers/firms/model.js';
+import { describeEntity, findRecord, layerRecordsNear, nearbyForLayer, viewSummaryForLayer } from './entityContext.js';
 
 const FULL_FIRE = {
   index: 7,
@@ -66,7 +67,7 @@ test('Nearby and in-view lists find a weak FIRMS detection below the analyst cut
   const far = { ...FULL_FIRE, lat: 60, lon: 40, frp: 1000 };
   const near = { ...FULL_FIRE, index: 100001, lat: 0, lon: -179.99, frp: 1 };
   const layerState = { _enabled: true, _firesByFrp: [...Array(100000).fill(far), near] };
-  const module = createQueries({ layerState, components: { model: { mapAnalystRecord } }, config: {} }).methods;
+  const module = createQueries({ layerState, components: { model: createModel({ services: { anchors: {} } }) }, config: {} }).methods;
   const layer = { id: 'local-firms', name: 'Active fires', enabled: true, module };
   const manager = { getAll: () => [layer], layers: new Map([[layer.id, layer]]) };
   const list = nearbyForLayer(manager, layer, { lat: 0, lon: 179.99 }, { radiusKm: 5 });
@@ -80,6 +81,7 @@ test('Nearby and in-view lists find a weak FIRMS detection below the analyst cut
   assert.equal(module.getAnalystRecords(1)[0].id, 'FIRE-00007');
 
   const center = { lat: 0, lon: 179.99 };
+  assert.deepEqual(layerRecordsNear(manager, layer.id, center, 25).map(({ record }) => record.id), ['FIRE-100001']);
   const viewport = { west: 179, east: -179, south: -1, north: 1 };
   for (const [rect, options] of [[viewport, {}], [null, { hemisphere: true }]]) {
     for (const query of ['', 'FIRE-100001']) {
@@ -111,7 +113,7 @@ test('FIRMS Nearby, search and sprite cards keep one detection identity after fe
     _firesByFrp: [first, other],
     _pickIndexById: new Map([['firms-7', first]]),
   };
-  const module = createQueries({ layerState, components: { model: { mapAnalystRecord } }, config: {} }).methods;
+  const module = createQueries({ layerState, components: { model: createModel({ services: { anchors: {} } }) }, config: {} }).methods;
   const layer = { id: 'local-firms', name: 'Active fires', enabled: true, module };
   const manager = { getAll: () => [layer], layers: new Map([[layer.id, layer]]) };
   const nearby = nearbyForLayer(manager, layer, first, { radiusKm: 10 }).items[0].identity;

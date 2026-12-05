@@ -267,7 +267,7 @@ test('the proxy asks Geotren at most once a minute, whatever the browsers poll',
 test('a sparse feed plays further behind instead of stalling', async () => {
   const { transitFeedTiming } = await import('../layers/transit/policy.js');
   const { MOTION_UNKNOWN_AFTER_MS, displayMotion, initializePlayback } =
-    await import('../layers/transit/movement.js');
+    await import('./transitMovement.js');
   const { PLAYBACK_MAX_DELAY_MS, createLagReservoir, createTrack, insertFix } =
     await import('./contactPlayback.js');
 

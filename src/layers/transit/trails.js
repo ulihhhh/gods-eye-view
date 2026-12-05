@@ -7,14 +7,18 @@ import {
   mergeHistory,
 } from '../../data/contactPlayback.js';
 import { createContactTrailRenderer } from '../../data/contactTrailRenderer.js';
-import { fixDistanceM } from './movement.js';
+import { approxDistanceM } from '../../data/approxDistance.js';
 import { createTrackIndex, pathBetween } from '../../data/trackFollow.js';
 import { transitStyleProfile } from '../../data/transitPresetStyle.js';
-import { TRANSIT_MODE_COLORS, transitRouteColorCss } from './policy.js';
+import {
+  TERRAIN_NEED,
+  TRANSIT_MODE_COLORS,
+  transitRouteColorCss,
+} from './policy.js';
 
 // Final Cesium batching uses 3,152 bytes per two-lane edge.
 // The 1,278-instance body plus 64 bytes/instance reserve stays below 2 MiB.
-export const TRAIL_VERTEX_LIMIT = 640;
+const TRAIL_VERTEX_LIMIT = 640;
 const STEP_M = 25;
 
 /** Shared prepared paths. Floors are aligned to work with Google 3D tiles. */
@@ -73,8 +77,7 @@ export function createTrails({ state, services, parts, source }) {
     return path;
   }
   let historyRequest = null;
-  let requestCount = 0,
-    abortCount = 0;
+  let abortCount = 0;
   let renderer = null,
     selected = null,
     fadeTimer = null,
@@ -121,11 +124,17 @@ export function createTrails({ state, services, parts, source }) {
       b = {};
     let vertices = 0,
       signature = '';
-    const floor = (point) => {
-      const answer = parts.height.requestHeight(point.lat, point.lon, entry);
+    const floor = (point, need) => {
+      const answer = parts.height.requestHeight(
+        point.lat,
+        point.lon,
+        entry,
+        need,
+      );
       if (collect) collect(point, answer);
       return answer.height;
     };
+    const onGround = parts.height.nearGround();
     // Selected active corridor gets first access to both surface budgets.
     if (collect && entry.key === state._selectedKey) {
       readFix(
@@ -141,7 +150,10 @@ export function createTrails({ state, services, parts, source }) {
       const track = followTrack(entry, a, b);
       const n = Math.min(
         TRAIL_VERTEX_LIMIT - 1,
-        Math.max(1, Math.ceil((track?.lengthM ?? fixDistanceM(a, b)) / STEP_M)),
+        Math.max(
+          1,
+          Math.ceil((track?.lengthM ?? approxDistanceM(a, b)) / STEP_M),
+        ),
       );
       for (let i = 0; i <= n; i++)
         floor(
@@ -153,19 +165,27 @@ export function createTrails({ state, services, parts, source }) {
               },
         );
     }
-    for (let i = 0; i < entry.track.count; i++) {
-      readFix(entry.track, i, a);
-      const h = floor(a);
-      if (h !== null) correctHeight(entry.track, a.seq, h);
-    }
-    const order = [];
-    const activeIndex = Math.max(
+    // A vehicle standing on its last fix draws no segment behind it.
+    const drawnFrom = Math.max(
       0,
       Math.min(
-        entry.track.count - 2,
+        entry.track.count - 1,
         entry.sample.fromSeq - entry.track.baseSeq,
       ),
     );
+    const activeIndex = Math.min(drawnFrom, Math.max(0, entry.track.count - 2));
+    // Fixes behind an unselected vehicle are kept but not drawn; above the
+    // ground gate its marker is placed from the fixes alone.
+    const needAt = (i, vertex) =>
+      entry === selected || (i >= drawnFrom && (!vertex || onGround))
+        ? TERRAIN_NEED.PATH
+        : TERRAIN_NEED.HISTORY;
+    for (let i = 0; i < entry.track.count; i++) {
+      readFix(entry.track, i, a);
+      const h = floor(a, needAt(i, false));
+      if (h !== null) correctHeight(entry.track, a.seq, h);
+    }
+    const order = [];
     for (let i = activeIndex; i + 1 < entry.track.count; i++) order.push(i);
     if (entry === selected)
       for (let i = activeIndex - 1; i >= 0; i--) order.push(i);
@@ -183,7 +203,7 @@ export function createTrails({ state, services, parts, source }) {
       const track = followTrack(entry, a, b);
       const desired = Math.max(
         1,
-        Math.ceil((track?.lengthM ?? fixDistanceM(a, b)) / STEP_M),
+        Math.ceil((track?.lengthM ?? approxDistanceM(a, b)) / STEP_M),
       );
       // Reserve endpoints for every future marker interval. Sparse reports
       // coarsen the active path instead of losing the vehicle to the body cap.
@@ -209,7 +229,7 @@ export function createTrails({ state, services, parts, source }) {
               lat: a.lat + (b.lat - a.lat) * fraction,
               lon: a.lon + (((b.lon - a.lon + 540) % 360) - 180) * fraction,
             };
-        const h = floor(point);
+        const h = floor(point, needAt(i, true));
         heights.push(h);
         points.push(point);
         if (h === null) {
@@ -230,7 +250,7 @@ export function createTrails({ state, services, parts, source }) {
           courses: track ? pathCourses(points) : null,
         });
       if (!valid && !draped) continue;
-      if (entry === selected && retainBody && fixDistanceM(a, b) > 0) {
+      if (entry === selected && retainBody && approxDistanceM(a, b) > 0) {
         for (let k = 0; k < n; k++)
           all.push({
             fromSeq: a.seq,
@@ -353,11 +373,12 @@ export function createTrails({ state, services, parts, source }) {
     entry.pathRevision = -1;
     prepareEntry(entry);
     update();
-    const feed = getRegisteredTransitFeed(entry.feedId);
+    const feed =
+      state._activeFeeds?.get(entry.feedId) ||
+      getRegisteredTransitFeed(entry.feedId);
     if (feed?.historyRetention) {
       const controller = new AbortController();
       historyRequest = controller;
-      requestCount++;
       source
         .getHistory(entry.feedId, entry.record.id, {
           signal: controller.signal,
@@ -448,7 +469,6 @@ export function createTrails({ state, services, parts, source }) {
     style,
     destroy: clear,
     requestDiagnostics: () => ({
-      requestCount,
       abortCount,
       pending: historyRequest !== null,
     }),

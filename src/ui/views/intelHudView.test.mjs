@@ -6,6 +6,7 @@
 // setup as hudPageVisibility.test.mjs).
 import '../../testSupport/registerDom.mjs';
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { createApp, nextTick } from 'vue';
 import { createPinia } from 'pinia';
@@ -17,6 +18,15 @@ import IntelHudView from './IntelHudView.vue';
 import { fakeCameraPort } from '../../testSupport/fakeCameraPort.mjs';
 import { toDegrees as deg } from '../../geo/index.js';
 import { assertSameNode } from '../../testSupport/domAssert.mjs';
+import { worldClock } from '../../time/worldClock.js';
+import {
+  DEFAULT_HUD_STYLE,
+  HUD_STYLES,
+  HUD_STYLE_STORAGE_KEY,
+  normalizeHudStyle,
+  readSavedHudStyle,
+  saveHudStyle,
+} from '../../hudLayouts.js';
 
 const MGRS_STUB_URL = 'gev-test-stub:mgrs';
 registerHooks({
@@ -106,8 +116,12 @@ test('the first view renders the corners, edges and bottom bar', async (t) => {
   assert.equal(text('hud-ais-vessel'), 'AIS: --');
   assert.equal(
     root.querySelector('.hud-rec').textContent,
-    '● REC  2026-01-01 00:00:00Z',
+    '● LIVE  2026-01-01 00:00:00Z',
   );
+  assert.equal(root.dataset.hudStyle, DEFAULT_HUD_STYLE);
+  assert.equal(root.dataset.timeState, 'live');
+  assert.equal(root.hasAttribute('data-recording'), false);
+  assert.equal(root.hasAttribute('data-identity-accent'), false);
   assert.equal(
     document.getElementById('hud-rec-dot').getAttribute('style'),
     null,
@@ -144,6 +158,38 @@ test('visibility, variant, style colors and readouts follow IntelHUD', async (t)
   hud.setMode('off');
   await nextTick();
   assert.equal(root.classList.contains('active'), false);
+});
+
+test('the HUD corner reserves the same space for short and wrapped text', async (t) => {
+  const { hud, root } = mount(t);
+  const sheet = document.createElement('style');
+  sheet.textContent = readFileSync(
+    new URL('../styles/overlays.css', import.meta.url),
+    'utf8',
+  );
+  document.head.append(sheet);
+  t.after(() => sheet.remove());
+  for (const variant of ['tactical', 'minimal']) {
+    hud.setVariant(variant);
+    hud._present({ mode: 'Globe', summary: 'Clear' });
+    await nextTick();
+
+    const corner = root.querySelector('.hud-top-left');
+    const size = () => {
+      const style = getComputedStyle(corner);
+      return [style.inlineSize, style.blockSize];
+    };
+    const short = size();
+    assert.ok(short.every((value) => value && value !== 'auto'));
+
+    hud._present({
+      mode: 'A long translated mode name that can wrap in the HUD',
+      summary: 'A longer weather and traffic summary '.repeat(12),
+    });
+    await nextTick();
+    assert.match(corner.querySelector('#hud-mode').textContent, /translated/);
+    assert.deepEqual(size(), short);
+  }
 });
 
 test('the selected vessel readout shows while a vessel is selected', async (t) => {
@@ -497,4 +543,101 @@ test('a readout keeps its text node and changes its text', async (t) => {
   hud._present({ summary: '' });
   await nextTick();
   assert.equal(document.getElementById('hud-summary').childNodes.length, 0);
+});
+
+test('HUD visual styles normalize, persist and update #intel-hud[data-hud-style]', async (t) => {
+  assert.deepEqual(HUD_STYLES, ['dual-reg', 'vault', 'dual-bezel', 'classic']);
+  assert.equal(normalizeHudStyle('VAULT'), 'vault');
+  assert.equal(normalizeHudStyle('unknown'), DEFAULT_HUD_STYLE);
+
+  const mem = new Map();
+  const storage = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => mem.set(k, String(v)),
+  };
+  assert.equal(readSavedHudStyle(storage), DEFAULT_HUD_STYLE);
+  assert.equal(saveHudStyle('dual-bezel', storage), 'dual-bezel');
+  assert.equal(mem.get(HUD_STYLE_STORAGE_KEY), 'dual-bezel');
+  assert.equal(readSavedHudStyle(storage), 'dual-bezel');
+
+  const { hud, root } = mount(t);
+  await nextTick();
+  assert.equal(hud.getHudStyle(), DEFAULT_HUD_STYLE);
+  assert.equal(root.dataset.hudStyle, DEFAULT_HUD_STYLE);
+  hud.setHudStyle('vault');
+  await nextTick();
+  assert.equal(hud.getHudStyle(), 'vault');
+  assert.equal(root.dataset.hudStyle, 'vault');
+  hud.setHudStyle('invalid-style');
+  await nextTick();
+  assert.equal(hud.getHudStyle(), DEFAULT_HUD_STYLE);
+  assert.equal(root.dataset.hudStyle, DEFAULT_HUD_STYLE);
+});
+
+test('setIdentity overrides and restores classification, system and accent lines', async (t) => {
+  const { hud, root } = mount(t);
+  await nextTick();
+  const initialClass = root.querySelector('.hud-classification').textContent;
+  const initialSystem = root.querySelector('.hud-system').textContent;
+  hud.setIdentity({
+    classification: 'FRONTIER // RX',
+    system: '@OPERATOR',
+    accent: true,
+  });
+  await nextTick();
+  assert.equal(
+    root.querySelector('.hud-classification').textContent,
+    'FRONTIER // RX',
+  );
+  assert.equal(root.querySelector('.hud-system').textContent, '@OPERATOR');
+  assert.equal(root.dataset.identityAccent, 'on');
+
+  hud.setIdentity(null);
+  await nextTick();
+  assert.equal(
+    root.querySelector('.hud-classification').textContent,
+    initialClass,
+  );
+  assert.equal(root.querySelector('.hud-system').textContent, initialSystem);
+  assert.equal(root.hasAttribute('data-identity-accent'), false);
+});
+
+test('worldClock replay and recording shift the HUD between LIVE, REPLAY and REC', async (t) => {
+  const { hud, root } = mount(t);
+  t.after(() => worldClock.goLive());
+  await nextTick();
+  assert.equal(root.dataset.timeState, 'live');
+  assert.equal(root.querySelector('.hud-rec-label').textContent, 'LIVE');
+
+  const twoHoursAgo = Date.now() - 2 * 3600 * 1000 - 14 * 60 * 1000;
+  worldClock.seek(twoHoursAgo);
+  await nextTick();
+  assert.equal(root.dataset.timeState, 'replay');
+  assert.equal(root.querySelector('.hud-rec-label').textContent, 'REPLAY');
+  assert.match(
+    root.querySelector('.hud-orbital').textContent,
+    /^HIST −02:1[345]$/,
+  );
+
+  hud.setRecording(true);
+  await nextTick();
+  assert.equal(root.dataset.recording, 'on');
+  assert.equal(
+    root.querySelector('.hud-rec-label').textContent,
+    'REPLAY · REC',
+  );
+
+  worldClock.goLive();
+  await nextTick();
+  assert.equal(root.dataset.timeState, 'live');
+  assert.equal(root.querySelector('.hud-rec-label').textContent, 'REC');
+  assert.match(
+    root.querySelector('.hud-orbital').textContent,
+    /^ORB: \d+ {2}PASS: DESC-\d+$/,
+  );
+
+  hud.setRecording(false);
+  await nextTick();
+  assert.equal(root.hasAttribute('data-recording'), false);
+  assert.equal(root.querySelector('.hud-rec-label').textContent, 'LIVE');
 });
