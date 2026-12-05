@@ -10,7 +10,6 @@ import {
 import {
   TRANSIT_FEED_REGISTRY,
   getTransitFeed,
-  haversineKm,
   publicTransitCatalog,
   transitFeedsInRange,
   transitModeFor,
@@ -25,7 +24,8 @@ import {
   excludeYieldedVehicles,
 } from './transitProxy.js';
 import { createTransitService } from '../sources/transitService.js';
-import { MODE_MAX_SPEED_MPS } from '../layers/transit/movement.js';
+import { MODE_MAX_SPEED_MPS } from './transitMovement.js';
+import { greatCircleKm } from '../geoDistance.js';
 import { buildTransitSelectionCopy } from '../layers/transit/policy.js';
 
 function embed(writer, tag, build) {
@@ -358,7 +358,7 @@ test('Renfe coverage holds every Cercanías network and stays out of next door',
   // The documented overspill: Lisbon is inside the peninsular circle.
   const cercanias = getTransitFeed('renfe-cercanias');
   assert.ok(
-    haversineKm(38.7223, -9.1393, cercanias.center.lat, cercanias.center.lon) <
+    greatCircleKm({ lat: 38.7223, lon: -9.1393 }, cercanias.center) <
       cercanias.loadRadiusKm,
   );
 });

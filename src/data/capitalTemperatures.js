@@ -9,7 +9,7 @@
  * PURE — no Cesium/DOM dependency, node-testable.
  */
 
-import { haversineKm } from './analystEngine.js';
+import { greatCircleKm } from '../geoDistance.js';
 
 /**
  * @param {{lat: number, lon: number}} capital
@@ -24,7 +24,7 @@ export function findNearestAemetStation(capital, stations) {
   let best = null;
   let bestKm = Infinity;
   for (const station of stations) {
-    const km = haversineKm(capital.lat, capital.lon, station.lat, station.lon);
+    const km = greatCircleKm(capital, station);
     if (km < bestKm) {
       bestKm = km;
       best = station;

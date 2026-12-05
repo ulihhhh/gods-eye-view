@@ -18,14 +18,18 @@ import {
   GTFS_INCREMENTALITY_FULL_DATASET,
   decodeVehiclePositions,
 } from './gtfsRealtime.js';
-import { getTransitFeed } from './transitFeeds.js';
+import { getTransitFeed, transitKeepsVehicle } from './transitFeeds.js';
 import { decodeFgcGeotren } from './fgcGeotren.js';
 import { applyServiceFields } from './transitServiceFields.js';
 import {
   TRANSIT_STANDARD_STOP_RELATION,
   TRANSIT_STOP_RELATIONS,
 } from './transitStopRelation.js';
-export { transitModeFor, transitRouteType } from './transitFeeds.js';
+export {
+  TRANSIT_POSITION_SOURCES,
+  transitModeFor,
+  transitRouteType,
+} from './transitFeeds.js';
 
 /** Fresh window: a snapshot younger than this is served without refetching. */
 export const TRANSIT_PROXY_TTL_MS = 15_000;
@@ -43,9 +47,7 @@ export const TRANSIT_MAX_REDIRECTS = 3;
  * so treating the whole 3xx range as a redirect turns every healthy unchanged
  * feed into a failure and walks it up the backoff ladder.
  */
-export const TRANSIT_REDIRECT_STATUSES = Object.freeze([
-  301, 302, 303, 307, 308,
-]);
+const TRANSIT_REDIRECT_STATUSES = Object.freeze([301, 302, 303, 307, 308]);
 
 /**
  * Whether an upstream status is a redirect this proxy should follow.
@@ -325,6 +327,10 @@ export function transitFeedTtlMs(feed) {
  * not implemented, so the honest answer is to decline the feed, not to render
  * a wrong one.
  *
+ * A feed with a `keepVehicle` filter (src/data/transitFeeds.js) keeps only the
+ * vehicles it accepts, here, before the snapshot is cached, served, retained
+ * or counted.
+ *
  * @param {object} feed Registry entry.
  * @param {Uint8Array|ArrayBuffer} bytes Raw GTFS-RT FeedMessage.
  * @param {number} [now=Date.now()] Fetch time (ms epoch).
@@ -340,7 +346,8 @@ export function transitFeedTtlMs(feed) {
  *   when loaded; vehicles gain a service name and destination (see
  *   transitServiceFields.js).
  * @returns {{ feedId: string, name: string, fetchedAt: number, feedTimestamp: number|null,
- *   version: string|null, entityCount: number, truncated: boolean, count: number, vehicles: object[] }}
+ *   version: string|null, entityCount: number, truncated: boolean, count: number,
+ *   vehicles: object[] }}
  */
 export function buildTransitSnapshot(
   feed,
@@ -392,6 +399,9 @@ export function snapshotFromDecoded(
       'differential',
     );
   }
+  const vehicles = decoded.vehicles.filter((v) =>
+    transitKeepsVehicle(feed, v.routeId, v.id, v.tripId),
+  );
   return {
     feedId: feed.id,
     name: feed.name,
@@ -400,7 +410,7 @@ export function snapshotFromDecoded(
     version: decoded.version,
     entityCount: decoded.entityCount,
     truncated: decoded.truncated,
-    count: decoded.vehicles.length,
+    count: vehicles.length,
     vehicles: repairVehicleTimestamps(
       applyStopPlaces(
         applyServiceFields(
@@ -410,12 +420,12 @@ export function snapshotFromDecoded(
               applyDerivedRoutes(
                 feed,
                 feed.speedUnit === 'km/h'
-                  ? decoded.vehicles.map((v) =>
+                  ? vehicles.map((v) =>
                       v.speedMps === null
                         ? v
                         : { ...v, speedMps: v.speedMps / 3.6 },
                     )
-                  : decoded.vehicles,
+                  : vehicles,
               ),
             ),
             stopNames,

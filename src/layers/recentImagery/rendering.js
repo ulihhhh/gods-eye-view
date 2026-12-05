@@ -17,23 +17,19 @@ import { markBaseTileset } from '../../render/baseTilesets.js';
 import { drawOf } from '../../render/rendererOf.js';
 import {
   PRODUCTS,
+  SLOT_IDS,
   boxKey,
-  gibsTemplate,
+  clampUnit,
   lonSpanDeg,
   nonCrossingBoxes,
+  sceneKey,
+  tenMetreAllowed,
 } from './model.js';
 
-const SLOT_IDS = ['a', 'b'];
-const SPLITS = new Set(['left', 'right', 'none']);
 const NO_HOST = Object.freeze({ collection: null, kind: 'none', globe: null });
 
 /** Render reason for a settled tile request. */
 export const TILE_RENDER_REASON = 'recent-imagery-tiles';
-
-function clampAlpha(value) {
-  const alpha = Number(value);
-  return Number.isFinite(alpha) ? Math.max(0, Math.min(1, alpha)) : 1;
-}
 
 /** One comparable key for a slot's draped parts. */
 const partsKey = (parts) => parts.map(boxKey).sort().join(';');
@@ -42,10 +38,14 @@ const partsKey = (parts) => parts.map(boxKey).sort().join(';');
  * The parts of a box a slot drapes. The VIIRS JPEG has no alpha and would
  * draw an empty side black, so it drapes only parts Worldview confirmed
  * present, and no part of a dateline box before the probe answers. A PNG
- * drapes every part not confirmed empty.
+ * from HLS drapes every part not confirmed empty. A 10 m day drapes every
+ * part while the box is within the 200 km limit, and none beyond it.
  */
 function drapedParts(candidate, box, { availableBoxes, emptyBoxes }) {
   const parts = nonCrossingBoxes(box);
+  if (PRODUCTS[candidate.product]?.cog) {
+    return tenMetreAllowed(box) ? parts : [];
+  }
   const keys = (list) => new Set(list.map(boxKey));
   if (PRODUCTS[candidate.product]?.format !== 'jpg') {
     if (!Array.isArray(emptyBoxes)) return parts;
@@ -91,39 +91,80 @@ function admitTileRequests(admission, requestRender) {
 /**
  * Create the renderer. The host it is bound to (`rebind`) carries the
  * viewer's globe port.
- * @param {{ tileTemplate?: Function, credit?: string, maxTileRequests?: number, requestRender?: (reason: string) => void }} [options]
+ * Cloud-Optimised GeoTIFF days (`PRODUCTS[p].cog`) draw through `cog`, a
+ * client of the COG worker, and `creditFor` names each day's credit.
+ * @param {{ tileTemplate: (product: string, day: string) => string, creditFor: (candidate: object) => string, cog?: { tile: Function, exportImage?: Function }, maxTileRequests?: number, requestRender?: (reason: string) => void }} options
  */
 export function createRecentImageryRenderer({
-  tileTemplate = gibsTemplate,
-  credit = 'NASA GIBS',
+  tileTemplate,
+  creditFor,
+  cog,
   maxTileRequests = 6,
   requestRender = () => {},
-} = {}) {
+}) {
   let host = NO_HOST;
   let destroyed = false;
   const admission = { limit: maxTileRequests, inFlight: 0 };
   /** @type {Record<'a'|'b', null | { layers: Array<object>, globe: object, candidate: object, parts: Array<object>, alpha: number, split: string }>} */
   const owned = { a: null, b: null };
   const admit = admitTileRequests(admission, requestRender);
+  const warned = new Set();
+
+  /**
+   * A cancelled, undrawn or failed tile is missing, never an error. The
+   * globe port's tile is `{ x, y, level }`; the worker's is `{ x, y, z }`.
+   */
+  function fetchCogTile(candidate, { tile, signal }) {
+    if (!cog) return Promise.resolve({ missing: true });
+    const { x, y, level: z } = tile;
+    return cog
+      .tile({ tile: { x, y, z }, scenes: candidate.granules }, signal)
+      .then(({ bytes, drawn }) =>
+        drawn && bytes
+          ? { bytes, contentType: 'image/png' }
+          : { missing: true },
+      )
+      .catch((error) => {
+        if (!signal?.aborted && error?.name !== 'AbortError') {
+          if (!warned.has(candidate.key)) {
+            warned.add(candidate.key);
+            console.warn(
+              `Recent imagery: ${candidate.key} tiles failed: ${error?.message || error}`,
+            );
+          }
+        }
+        return { missing: true };
+      });
+  }
 
   function specFor(candidate, box) {
     const product = PRODUCTS[candidate.product];
-    return {
+    const rectangle = {
+      west: box.west,
+      south: box.south,
+      east: box.east,
+      north: box.north,
+    };
+    const base = {
       kind: 'xyz',
-      url: tileTemplate(candidate.product, candidate.day),
-      subdomains: ['a', 'b', 'c'],
       tiling: 'webMercator',
       minLevel: 0,
       maxLevel: product.maxLevel,
-      rectangle: {
-        west: box.west,
-        south: box.south,
-        east: box.east,
-        north: box.north,
-      },
-      credit: { text: credit },
+      rectangle,
+      credit: { text: creditFor(candidate) },
       admit,
     };
+    return product.cog
+      ? {
+          ...base,
+          url: 'cog://{z}/{x}/{y}',
+          fetchTile: (request) => fetchCogTile(candidate, request),
+        }
+      : {
+          ...base,
+          url: tileTemplate(candidate.product, candidate.day),
+          subdomains: ['a', 'b', 'c'],
+        };
   }
 
   function removeOwned(slotId) {
@@ -137,7 +178,7 @@ export function createRecentImageryRenderer({
   function applyLook(record) {
     for (const layer of record.layers) {
       layer.alpha = record.alpha;
-      layer.split = SPLITS.has(record.split) ? record.split : 'none';
+      layer.split = record.split;
     }
   }
 
@@ -160,7 +201,7 @@ export function createRecentImageryRenderer({
   return {
     /**
      * Drape the parts of a candidate's box that the evidence allows (see drapedParts).
-     * The same candidate on the same port keeps the layer of each unchanged part.
+     * The same candidate with the same scenes on the same port keeps the layer of each unchanged part.
      * @param {'a'|'b'} slotId
      * @param {object} candidate
      * @param {object} box Degrees box.
@@ -184,12 +225,13 @@ export function createRecentImageryRenderer({
         return false;
       }
       const current = owned[slotId];
-      const look = { alpha: clampAlpha(alpha), split: splitDirection };
+      const look = { alpha: clampUnit(alpha), split: splitDirection };
       const parts = drapedParts(candidate, box, { availableBoxes, emptyBoxes });
       if (
         current &&
         current.globe === host.globe &&
         current.candidate.key === candidate.key &&
+        sceneKey(current.candidate) === sceneKey(candidate) &&
         parts.length
       ) {
         if (partsKey(current.parts) !== partsKey(parts)) {
@@ -235,6 +277,29 @@ export function createRecentImageryRenderer({
       return true;
     },
 
+    /**
+     * A COG day's box as a PNG from the worker, at native resolution up to
+     * about 4,000 px a side (see exportGeometry), with its credit and the `scale` line in a footer
+     * below the image. Null for a day the worker does not draw.
+     * @param {object} candidate
+     * @param {object} box Degrees box.
+     * @param {{ scale?: string, signal?: AbortSignal }} [options]
+     * @returns {Promise<{ bytes: ArrayBuffer | null, drawn: boolean } | null>}
+     */
+    exportImage(candidate, box, { scale = '', signal } = {}) {
+      if (!PRODUCTS[candidate?.product]?.cog || !cog?.exportImage)
+        return Promise.resolve(null);
+      return cog.exportImage(
+        {
+          box,
+          scenes: candidate.granules,
+          credit: creditFor(candidate),
+          scale,
+        },
+        signal,
+      );
+    },
+
     /** @param {'a'|'b'} slotId */
     hideSlot(slotId) {
       if (removeOwned(slotId)) requestRender('recent-imagery-hide');
@@ -246,7 +311,7 @@ export function createRecentImageryRenderer({
      */
     setAlpha(slotId, alpha) {
       const record = owned[slotId];
-      const next = clampAlpha(alpha);
+      const next = clampUnit(alpha);
       if (!record || record.alpha === next) return;
       record.alpha = next;
       applyLook(record);

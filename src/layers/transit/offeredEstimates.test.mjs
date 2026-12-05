@@ -46,6 +46,11 @@ function setup({ rows }) {
     _generation: 1,
     _cameraRevision: 0,
     _altitudeGateOpen: false,
+    _catalogFeeds: null,
+    _catalogRequest: null,
+    _catalogRetryTimer: null,
+    _catalogFailures: 0,
+    _catalogRetryAt: 0,
   };
   const parts = {
     ingestion: {
@@ -56,7 +61,10 @@ function setup({ rows }) {
     rendering: { syncRenderHold: () => {}, requestVisibility: () => {} },
   };
   const source = {
-    getFeeds: async () => {
+    getFeeds: async (options) => {
+      // Upstream's one catalog read per layer (it passes a signal) answers
+      // with no extra feeds; only the fork's offered-estimates reads count.
+      if (options?.signal) return [];
       reads.push(Date.now());
       const answer = rows();
       if (answer instanceof Error) throw answer;

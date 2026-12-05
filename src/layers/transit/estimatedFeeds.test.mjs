@@ -8,8 +8,9 @@ import { setLocale } from '../../i18n/index.js';
 import { createLagReservoir } from '../../data/contactPlayback.js';
 import { getRegisteredTransitFeed } from '../../data/transitFeeds.js';
 import { buildTransitSelectionCopy, transitFeedTiming } from './policy.js';
-import { initializePlayback, recordFix } from './movement.js';
+import { initializePlayback, recordFix } from '../../data/transitMovement.js';
 import { createControls } from './controls.js';
+import { DEFAULT_TRANSIT_CATEGORIES } from './categories.js';
 import {
   decodeLayerStateParams,
   encodeLayerStateParams,
@@ -104,10 +105,13 @@ function controlsWith({ enabled = true, inRange = true } = {}) {
     _enabled: enabled,
     _showEstimated: true,
     _estimatedInRange: inRange,
+    _vehicles: new Map(),
+    _categories: { ...DEFAULT_TRANSIT_CATEGORIES },
     _panel: { invalidate: () => (calls.stats += 1) },
   };
   const parts = {
     viewport: { runProximityCheck: () => (calls.proximity += 1) },
+    rendering: { applyCategoryVisibility: () => {} },
   };
   const { methods } = createControls({ state, parts });
   return { methods, state, calls };
@@ -115,12 +119,14 @@ function controlsWith({ enabled = true, inRange = true } = {}) {
 
 test('the ESTIMATED pill shows only while an estimated feed covers the view', () => {
   setLocale('en');
-  assert.deepEqual(
-    controlsWith({ inRange: false }).methods.getRowControls().chips,
-    [],
+  const estimatedChip = (methods) =>
+    methods.getRowControls().chips.find((chip) => chip.id === 'estimated');
+  assert.equal(
+    estimatedChip(controlsWith({ inRange: false }).methods),
+    undefined,
   );
   const { methods } = controlsWith();
-  const [chip] = methods.getRowControls().chips;
+  const chip = estimatedChip(methods);
   assert.equal(chip.id, 'estimated');
   assert.equal(chip.label, 'ESTIMATED');
   assert.equal(chip.active, true);
@@ -129,11 +135,15 @@ test('the ESTIMATED pill shows only while an estimated feed covers the view', ()
 
 test('switching estimates off re-runs the proximity check at once', () => {
   const { methods, state, calls } = controlsWith();
-  assert.deepEqual(methods.getParams(), { estimated: true });
+  assert.equal(methods.getParams().estimated, true);
   assert.equal(methods.setParams({ estimated: false }), true);
   assert.equal(state._showEstimated, false);
   assert.equal(calls.proximity, 1);
-  assert.equal(methods.getRowControls().chips[0].active, false);
+  assert.equal(
+    methods.getRowControls().chips.find((chip) => chip.id === 'estimated')
+      .active,
+    false,
+  );
   // The same value again, or an unrelated key, changes nothing.
   methods.setParams({ estimated: false });
   methods.setParams({});
@@ -155,6 +165,7 @@ test('the choice travels in the share link as a Transit option', () => {
   assert.equal(params.get('l'), 'j');
   assert.ok(params.get('lo').split('_').includes('j.e.0'));
   assert.deepEqual(decodeLayerStateParams(params).options.transit, {
+    ...DEFAULT_TRANSIT_CATEGORIES,
     estimated: false,
   });
   // On is the default and is not written.
