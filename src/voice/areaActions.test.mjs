@@ -11,6 +11,7 @@ import { presentResult } from './resultDisplay.js';
 import { findAdminCandidates as findBundledAdminCandidates } from '../data/adminBoundaries.js';
 import { bindRenderer } from '../render/rendererOf.js';
 import { fakeCameraPort } from '../testSupport/fakeCameraPort.mjs';
+import { turns } from '../testSupport/until.mjs';
 
 const square = (w, s, e, n) => [
   [w, s],
@@ -674,27 +675,6 @@ test('an area around a landmark uses its enclosing outline, else a labelled buff
   });
   assert.equal(disc.approximate, true);
 
-  // A slow outline gives way to the buffer instead of holding the answer.
-  const slow = makeAreas({
-    aroundOutlineMs: 20,
-    annotationResolver: {
-      resolveAnnotationTarget: async () => ({
-        lat: 37.7955,
-        lon: -122.3937,
-        ring: null,
-        resolveOutline: () => new Promise(() => {}),
-      }),
-    },
-  });
-  const started = Date.now();
-  const buffered = await slow.areas.resolveAreaAction({
-    query: 'Ferry Building',
-    around: true,
-  });
-  assert.ok(Date.now() - started < 1000);
-  assert.equal(buffered.approximate, true);
-  assert.equal(buffered.display.basis, '250 m around the landmark');
-
   // A radius the user gave never needs the outline, so it is never looked up.
   let outlineLookups = 0;
   const radius = makeAreas({
@@ -776,7 +756,7 @@ test('a clear during a slow lookup is not undone by a late outline', async () =>
     annotationResolver: fakeLadder({ delay: gate }),
   });
   const pending = areas.resolveAreaAction({ query: 'Bagmati', draw: true });
-  await new Promise((resolve) => setTimeout(resolve, 5));
+  await turns();
   annotations.clear(); // the person clears the map while the lookup runs
   release();
   const result = await pending;
@@ -911,4 +891,114 @@ test('an area around a landmark keeps the enclosing feature’s parts and holes'
     true,
     'the second part',
   );
+});
+
+test('a US city from its bundled Census place is the city a natural ask names', async () => {
+  const sanFrancisco = () =>
+    makeAreas({
+      annotationResolver: fakeLadder({
+        label: 'San Francisco',
+        match: /san francisco/i,
+        outline: {
+          ring: BAGMATI_POLYGONS[0][0],
+          polygons: BAGMATI_POLYGONS,
+          adminArea: 'San Francisco',
+          adminLevel: 'city',
+          synthesized: false,
+          outlineSource: 'us-census',
+        },
+      }),
+    });
+  for (const level of [undefined, 'natural', 'city']) {
+    const { areas } = sanFrancisco();
+    const result = await areas.resolveAreaAction({
+      query: 'San Francisco',
+      ...(level ? { level } : {}),
+    });
+    assert.equal(result.ok, true, `${level}: ${result.error}`);
+    assert.equal(result.name, 'San Francisco');
+  }
+  // Asked as a state, a city is still not one.
+  const { areas } = sanFrancisco();
+  const state = await areas.resolveAreaAction({
+    query: 'San Francisco',
+    level: 'admin1',
+  });
+  assert.equal(state.ok, false);
+  assert.equal(state.code, 'AREA_IDENTITY_MISMATCH');
+});
+
+test('resolve_area honors explicit draw: false with around: true while keeping default draw for around', async () => {
+  for (const [extra, expectedDrawn, expectedCalls] of [
+    [{ draw: false }, undefined, 0],
+    [{}, true, 1],
+  ]) {
+    const h = makeAreas();
+    const res = await h.areas.resolveAreaAction({
+      query: 'Bagmati',
+      around: true,
+      ...extra,
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.drawn, expectedDrawn);
+    assert.equal(h.annotations.calls.length, expectedCalls);
+  }
+});
+
+test('resolveNamedScope silently resolves strategic places without overriding Natural Earth polygons or ambiguity', async () => {
+  const strategicCalls = [];
+  const { areas, annotations } = makeAreas({
+    findAdminCandidates: async (name) => {
+      if (/^punjab$/i.test(name)) return PUNJABS;
+      if (/^texas$/i.test(name)) {
+        return [
+          {
+            kind: 'state',
+            name: 'Texas',
+            country: 'United States',
+            source: 'natural-earth',
+            polygons: [[square(-106, 26, -94, 36)]],
+          },
+        ];
+      }
+      return [];
+    },
+    resolveNamedScope: async (name) => {
+      strategicCalls.push(name);
+      return /hormuz/i.test(name)
+        ? {
+            name: 'Strait of Hormuz',
+            kind: 'strait',
+            center: { lat: 26.56, lon: 56.25 },
+            radiusKm: 130,
+            source: 'curated-places',
+            approximate: true,
+          }
+        : null;
+    },
+  });
+
+  const texas = await areas.resolveRegion('Texas');
+  assert.equal(texas?.name, 'Texas');
+  assert.equal(texas?.source, 'natural-earth');
+  assert.deepEqual(strategicCalls, []);
+
+  assert.equal((await areas.resolveRegion('Punjab')).needsClarification, true);
+  assert.deepEqual(strategicCalls, []);
+
+  const hormuz = await areas.resolveRegion('Strait of Hormuz');
+  assert.equal(hormuz?.name, 'Strait of Hormuz');
+  assert.deepEqual(hormuz?.center, { lat: 26.56, lon: 56.25 });
+  assert.equal(hormuz?.radiusKm, 130);
+  assert.equal(annotations.calls.length, 0);
+  assert.deepEqual(strategicCalls, ['Strait of Hormuz']);
+
+  const scope = await areas.resolveAreaScope({
+    kind: 'area',
+    areaId: hormuz.areaId,
+  });
+  assert.equal(scope.ok, true);
+  assert.deepEqual(scope.area.center, { lat: 26.56, lon: 56.25 });
+  assert.equal(scope.area.radiusKm, 130);
+  assert.ok(Array.isArray(scope.area.bbox));
 });

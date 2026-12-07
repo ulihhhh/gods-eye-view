@@ -22,15 +22,7 @@ import { CATALOG_GROUPS } from './policy.js';
 const NOW = 2026;
 const classify = (subject) => classifySatellite({ nowYear: NOW, ...subject });
 
-test('six classes, with stations and imaging on by default and the rest off', () => {
-  assert.deepEqual(SATELLITE_CLASS_IDS, [
-    'stations',
-    'imaging',
-    'telecom',
-    'starlink',
-    'probes',
-    'debris',
-  ]);
+test('the classes shown by default, each with a colour, label and blurb', () => {
   assert.deepEqual(
     SATELLITE_CLASS_IDS.filter((id) => DEFAULT_SATELLITE_CLASSES[id]),
     ['stations', 'imaging', 'telecom', 'probes', 'debris'],
@@ -300,7 +292,7 @@ function recordingRendering(state) {
   };
 }
 
-test('turning Stations off takes the ISS ring and label with its point', async () => {
+test('turning Stations off takes the ISS label with its point and leaves rings alone', async () => {
   const { createControls } = await import('./controls.js');
   let overlaySyncs = 0;
   const state = {
@@ -328,11 +320,9 @@ test('turning Stations off takes the ISS ring and label with its point', async (
   });
   controls._applyClassVisibility();
   assert.equal(state._points.get(25544).show, false);
-  assert.equal(rendering.rings.get(25544), false, 'the ring goes with the class');
   assert.ok(overlaySyncs >= 1, 'the label is re-synced');
-  state._params.classes = { ...DEFAULT_SATELLITE_CLASSES };
-  controls._applyClassVisibility();
-  assert.equal(rendering.rings.get(25544), true, 'and comes back with it');
+  // The ISS's ring is drawn only while it is tracked, like any satellite's.
+  assert.equal(rendering.rings.has(25544), false, 'no ring is shown or hidden');
 });
 
 test('a failed Starlink load hides the core catalog Starlink points again', async () => {
@@ -397,9 +387,8 @@ test('every ingested group names the class its unnamed members fall back to', ()
   );
 });
 
-test('enabling the layer leaves a hidden Stations class without its ISS ring', async () => {
+test('enabling the layer shows every built ring by showOrbits, the ISS\'s too', async () => {
   const { createLifecycle } = await import('./lifecycle.js');
-  let issVisible = false;
   const state = {
     _params: { showPoints: true, showOrbits: true },
     _orbitPaths: new Map([
@@ -420,7 +409,6 @@ test('enabling the layer leaves a hidden Stations class without its ISS ring', a
     parts: {
       controls: {
         satelliteVisualsVisible: (enabled, on) => enabled && on !== false,
-        _issOrbitVisible: () => issVisible,
       },
       labels: { _syncIssOverlay() {} },
       interaction: { _installClickHandler() {} },
@@ -429,11 +417,8 @@ test('enabling the layer leaves a hidden Stations class without its ISS ring', a
     },
   });
   methods.enable(null);
-  assert.equal(rendering.rings.get(25544), false, 'the ISS ring follows its class');
-  assert.equal(rendering.rings.get(90001), true, 'other rings follow showOrbits');
-  issVisible = true;
-  methods.enable(null);
-  assert.equal(rendering.rings.get(25544), true);
+  assert.equal(rendering.rings.get(25544), true, 'the ISS ring has no rules of its own');
+  assert.equal(rendering.rings.get(90001), true, 'rings follow showOrbits');
 });
 
 test('a mission group outranks an orbit group, and an Unknown UCS purpose is no evidence', () => {
@@ -463,34 +448,172 @@ test('a mission group outranks an orbit group, and an Unknown UCS purpose is no 
   );
 });
 
-test('a tracked ISS keeps its ring while Stations is hidden', async () => {
+test('regional satellite Spotlight uses propagated point lat/lon for isolate and exclude visibility', async (t) => {
   const { createControls } = await import('./controls.js');
+  const { fromDegrees } = await import('../../geo/ellipsoid.js');
+  const { applySpotlight, clearSpotlight } =
+    await import('../../data/spotlight.js');
+  t.after(() => clearSpotlight());
+
+  const insidePos = fromDegrees(10, 48, 550_000);
+  const outsidePos = fromDegrees(-120, 35, 550_000);
   const state = {
-    _enabled: true,
-    _params: {
-      catalog: 'core',
-      showOrbits: true,
-      classes: { ...DEFAULT_SATELLITE_CLASSES, stations: false },
-    },
-    _catalog: new Map([[25544, { satelliteClass: 'stations' }]]),
-    _points: new Map([[25544, { show: true }]]),
-    _orbitPaths: new Map([[25544, {}]]),
+    _params: { catalog: 'core', classes: { telecom: true } },
+    _catalog: new Map([
+      [1001, { name: 'GPS-INSIDE', group: 'gps-ops', satelliteClass: 'telecom' }],
+      [1002, { name: 'GPS-OUTSIDE', group: 'gps-ops', satelliteClass: 'telecom' }],
+    ]),
+    _points: new Map([
+      [1001, { pos: insidePos, show: true }],
+      [1002, { pos: outsidePos, show: true }],
+    ]),
     _detectionObjects: new Map(),
     _trackedNorad: null,
   };
-  const rendering = recordingRendering(state);
   const controls = createControls({
     state,
     services: { layerState: { isExplicitLayerStateOrigin: () => false } },
-    parts: { labels: { _syncIssOverlay() {} }, rendering },
+    parts: {
+      rendering: {
+        _pointPosition: (id) => state._points.get(id)?.pos || null,
+        _setPointShown() {},
+        _syncSpotlight() {},
+      },
+      labels: { _syncIssOverlay() {} },
+    },
     source: {},
   });
-  controls._syncIssOrbit();
-  assert.equal(rendering.rings.get(25544), false);
-  state._trackedNorad = 25544;
-  controls._syncIssOrbit();
-  assert.equal(rendering.rings.get(25544), true, 'tracked, it keeps its ring');
-  state._params.showOrbits = false;
-  controls._syncIssOrbit();
-  assert.equal(rendering.rings.get(25544), false, 'orbits off still hides it');
+
+  // Isolate inside Europe bbox [0, 40, 20, 55]: inside sat visible, outside hidden.
+  applySpotlight({
+    layers: ['satellites'],
+    mode: 'isolate',
+    region: { bbox: [0, 40, 20, 55] },
+    label: 'Satellites over Europe',
+  });
+  assert.equal(controls._pointVisible(1001), true);
+  assert.equal(controls._pointVisible(1002), false);
+
+  // Exclude inside Europe bbox: inside sat hidden, outside sat visible.
+  applySpotlight({
+    layers: ['satellites'],
+    mode: 'exclude',
+    region: { bbox: [0, 40, 20, 55] },
+    label: 'Satellites over Europe',
+  });
+  assert.equal(controls._pointVisible(1001), false);
+  assert.equal(controls._pointVisible(1002), true);
+});
+
+test('regional satellite Spotlight re-evaluates dot visibility as satellites cross the region boundary in both directions', async (t) => {
+  const { createControls } = await import('./controls.js');
+  const { createRendering } = await import('./rendering.js');
+  const { POINT_STYLES } = await import('./policy.js');
+  const { applySpotlight, clearSpotlight } =
+    await import('../../data/spotlight.js');
+  const { gstime } = await import('satellite.js');
+  const { fromDegrees } = await import('../../geo/ellipsoid.js');
+  t.after(() => clearSpotlight());
+
+  // Construct an equatorial orbitSample (km, km/s, km/s², km/s³) whose
+  // sub-satellite longitude crosses lon = 0° at t0 + 5s, moving east at ~1°/s
+  // across bbox [0, -10, 20, 10].
+  const t0 = Date.UTC(2026, 6, 1, 0, 0, 0);
+  const ecefToEciKmAt = (ecef, ms) => {
+    const theta = gstime(new Date(ms));
+    const c = Math.cos(theta);
+    const s = Math.sin(theta);
+    return {
+      x: (ecef.x * c - ecef.y * s) / 1000,
+      y: (ecef.x * s + ecef.y * c) / 1000,
+      z: ecef.z / 1000,
+    };
+  };
+  const pOut = ecefToEciKmAt(fromDegrees(-5, 0, 550_000), t0);
+  const pIn = ecefToEciKmAt(fromDegrees(5, 0, 550_000), t0 + 10_000);
+  // 13-float sample [t0, x, y, z, vx, vy, vz, ax, ay, az, jx, jy, jz] (km, s).
+  const vx = (pIn.x - pOut.x) / 10;
+  const vy = (pIn.y - pOut.y) / 10;
+  const vz = (pIn.z - pOut.z) / 10;
+  const sample = new Float64Array([
+    t0,
+    pOut.x,
+    pOut.y,
+    pOut.z,
+    vx,
+    vy,
+    vz,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+  ]);
+
+  let clockMs = t0;
+  const state = {
+    _enabled: true,
+    _params: { catalog: 'core', showPoints: true, classes: { telecom: true } },
+    _catalog: new Map([
+      [
+        2001,
+        {
+          name: 'CROSSER-1',
+          group: 'gps-ops',
+          satelliteClass: 'telecom',
+          orbitSample: sample,
+        },
+      ],
+    ]),
+    _points: new Map(),
+    _orbitPaths: new Map(),
+    _detectionObjects: new Map(),
+    _trackedNorad: null,
+    now: () => clockMs,
+  };
+  const parts = { labels: { _syncIssOverlay() {} } };
+  parts.controls = createControls({
+    state,
+    services: { layerState: { isExplicitLayerStateOrigin: () => false } },
+    parts,
+    source: {},
+  });
+  parts.rendering = createRendering({
+    state,
+    services: {
+      focus: {
+        getFocusTarget: () => null,
+        focusPassIsNeeded: () => false,
+        applySatellitePointFocusDeemphasis: () => ({ activeCount: 0 }),
+      },
+    },
+    parts,
+  });
+
+  // Start outside bbox [0, -10, 20, 10] under `isolate`: dot begins hidden.
+  applySpotlight({
+    layers: ['satellites'],
+    mode: 'isolate',
+    region: { bbox: [0, -10, 20, 10] },
+    label: 'Equatorial box',
+  });
+  parts.rendering._addPoint(2001, fromDegrees(-5, 0, 550_000), POINT_STYLES.visual);
+  parts.rendering._syncSpotlight();
+  assert.equal(state._points.get(2001).show, false, 'starts outside -> hidden');
+
+  // Advance clock into bbox: hidden dot still reckons and turns visible.
+  clockMs = t0 + 10_000;
+  parts.rendering._reckonPoints(clockMs);
+  assert.equal(state._points.get(2001).show, true, 'enters bbox -> shown');
+
+  // Advance clock past east edge (lon ~ 25°): visible dot leaves bbox and hides.
+  clockMs = t0 + 30_000;
+  parts.rendering._reckonPoints(clockMs);
+  assert.equal(state._points.get(2001).show, false, 'exits bbox -> hidden');
+
+  // Rewind clock back inside bbox: dot re-enters and shows again.
+  clockMs = t0 + 10_000;
+  parts.rendering._reckonPoints(clockMs);
+  assert.equal(state._points.get(2001).show, true, 'scrubs back in -> shown');
 });

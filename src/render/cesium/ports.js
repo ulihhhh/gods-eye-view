@@ -18,7 +18,7 @@ import { createControlledCamera } from './controlledCamera.js';
 import { listenerList, toCartesian, uncaught } from './common.js';
 import { createCesiumCredits } from './credits.js';
 import { createCesiumDraw } from './draw.js';
-import { GPU_ICON_CAPABILITIES } from './gpuIcons.js';
+import { gpuIconCapabilities } from './gpuIcons.js';
 import { createCesiumEffects } from './effects.js';
 import { renderNow, willDraw } from './frame.js';
 import { createCesiumGlobe } from './globe.js';
@@ -53,8 +53,6 @@ const GLOBE_CAPABILITIES = [
   'imageryDecoded',
   'surfaceIdentity',
   'surfaceShading',
-  // A MapLibre style's vector tiles, painted as imagery (`vectorBase.js`).
-  'vectorBase',
   'globeVisibility',
 ];
 
@@ -91,6 +89,8 @@ export function cesiumCapabilities(scene, only) {
       : []),
     // Lines in runs, a piece a run (`draw.js`).
     'lineBreaks',
+    // Shape and line sets say when their latest write is drawn (`draw.js`).
+    'setDrawn',
     'followFrame',
     'pointVisibility',
     // Cesium's AUTODETECT tracking frame (`follow.js`).
@@ -102,7 +102,7 @@ export function cesiumCapabilities(scene, only) {
     ...(scene?.screenSpaceCameraController && scene?.preRender
       ? ['keepEarthFramed']
       : []),
-    ...GPU_ICON_CAPABILITIES,
+    ...gpuIconCapabilities(scene),
     // Icon sets cluster on screen, on billboards and the GPU (`draw.js`).
     'cluster',
     'styles',
@@ -409,6 +409,7 @@ export function createCesiumPorts(
       // The latch stays as Cesium keeps it: a resume before that callback
       // runs keeps the one loop rather than start a second.
       widget.useDefaultRenderLoop = !suspended;
+      effectsPart?.setSuspended?.(suspended);
       if (!suspended) scene.requestRender();
     },
     // Draws even when nothing asked for a frame; throws when it fails.
