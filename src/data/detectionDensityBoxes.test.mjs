@@ -6566,7 +6566,7 @@ test('an isolated vessel label stays readable through the aperture in both direc
   }
 });
 
-test('Regional paint between solves brackets a new glyph outside the text aperture', () => {
+test('Regional brackets admit a new glyph outside the text aperture at the next solve', () => {
   const env = installHostEnv({ altitudeM: 120_000 });
   const rows = [
     { id: 'selected', type: 'AIR', position: worldAtScreen(800, 450) },
@@ -6596,13 +6596,19 @@ test('Regional paint between solves brackets a new glyph outside the text apertu
       bracketHalfHeight: 9,
     });
     env.ctx.calls.length = 0;
-    env.viewer.camera.viewMatrix[12] += 0.001;
     env.advance(16);
     env.postRender.raise();
+    assert.equal(getDetectionDiagnostics().didSolve, false);
+    assert.equal(getDetectionDiagnostics().boxCount, 1);
+    assert.ok(
+      !getDetectionDiagnostics().labeledKeys.includes('flights:arrival'),
+    );
+    env.ctx.calls.length = 0;
+    env.advance(125);
+    env.postRender.raise();
     const diag = getDetectionDiagnostics();
-    assert.equal(diag.didSolve, false);
+    assert.equal(diag.didSolve, true);
     assert.equal(diag.boxCount, 2);
-    assert.ok(!diag.labeledKeys.includes('flights:arrival'));
     const paths = [
       ...new Set(
         env.ctx.calls
@@ -6614,12 +6620,17 @@ test('Regional paint between solves brackets a new glyph outside the text apertu
     // dims to the approved peripheral floor in its own alpha-band Path2D.
     assert.equal(paths.length, 2);
     const arrivalPath = paths.find((p) =>
-      p.points.some((pt) => pt[0] === 93.5 && pt[1] === 191.5),
+      p.points.some(
+        (pt) => Math.abs(pt[0] - 93.5) < 1e-5 && Math.abs(pt[1] - 191.5) < 1e-5,
+      ),
     );
     assert.ok(arrivalPath, 'outside-aperture arrival bracket was painted');
     assert.equal(arrivalPath.points.length, 12);
     assert.ok(
-      arrivalPath.points.some((pt) => pt[0] === 107.5 && pt[1] === 209.5),
+      arrivalPath.points.some(
+        (pt) =>
+          Math.abs(pt[0] - 107.5) < 1e-5 && Math.abs(pt[1] - 209.5) < 1e-5,
+      ),
     );
   } finally {
     env.cleanup();
@@ -7734,5 +7745,201 @@ test('detection reconciled spotlight resolves FIRMS detectionKey alias on local-
   } finally {
     clearSpotlight();
     env.cleanup();
+  }
+});
+
+test('spotlight challengers smoothly displace ordinary same-layer incumbents at rest under strict density caps while preserving emergencies', () => {
+  const arbiter = new LabelArbiter();
+  const capacity = 20;
+  const makeCand = (
+    key,
+    x,
+    y,
+    priority,
+    spotlightMatch = false,
+    layerId = 'flights',
+  ) => ({
+    key,
+    layerId,
+    sourceId: key,
+    type: layerId === 'vessels' ? 'SEA' : 'AIR',
+    priority,
+    spotlightMatch,
+    emphasis: spotlightMatch || priority >= 130,
+    screenX: x,
+    screenY: y,
+    centerDistance: Math.hypot(x - 640, y - 360),
+    keyholeAlpha: 1,
+    spreadRank: 0,
+    placements: [
+      {
+        corner: 'NE',
+        rect: { x: x + 4, y: y - 10, w: 60, h: 20 },
+      },
+    ],
+  });
+
+  // Step 1: 19 ordinary flights + 1 emergency flight fill all 20 incumbent slots.
+  const initial = [makeCand('emerg-0', 80, 80, 130, false)];
+  for (let i = 0; i < 19; i++) {
+    const col = (i + 1) % 10;
+    const row = Math.floor((i + 1) / 10);
+    initial.push(
+      makeCand(`ord-${i}`, 80 + col * 110, 80 + row * 70, 50, false),
+    );
+  }
+  let now = 1000;
+  const solveOpts = {
+    capacity,
+    maxNewAdmissions: 20,
+    preserveIncumbents: true,
+    holdAllIncumbents: false,
+    spread: 'radial',
+    incumbentOverlap: 'yield',
+    collectDiagnostics: true,
+  };
+  arbiter.solve(initial, { ...solveOpts, now });
+  assert.equal(arbiter.selectedKeys.size, capacity);
+
+  // Step 2: Same spotlight revision — 60 spotlighted flights enter while ordinary incumbents hold slots.
+  const withSpotlights = [...initial];
+  for (let i = 0; i < 60; i++) {
+    const col = i % 10;
+    const row = 2 + Math.floor(i / 10);
+    withSpotlights.push(
+      makeCand(`spot-${i}`, 80 + col * 110, 80 + row * 70, 125, true),
+    );
+  }
+  const spotKeys = new Set(
+    withSpotlights.filter((c) => c.spotlightMatch).map((c) => c.key),
+  );
+  // During camera motion (holdAllIncumbents: true), ordinary incumbents stay pinned (zero flicker).
+  now += 200;
+  arbiter.solve(withSpotlights, {
+    ...solveOpts,
+    now,
+    maxNewAdmissions: 6,
+    holdAllIncumbents: true,
+  });
+  assert.equal(arbiter.selectedKeys.size, capacity);
+  assert.equal(
+    Array.from(arbiter.selectedKeys).filter((k) => spotKeys.has(k)).length,
+    0,
+    'motion hold must not flicker incumbents',
+  );
+
+  // At rest (holdAllIncumbents: false), spotlight challengers displace ordinary incumbents within cap,
+  // while keeping the emergency incumbent intact and never exceeding capacity.
+  for (let step = 0; step < 5; step++) {
+    now += 250;
+    arbiter.solve(withSpotlights, {
+      ...solveOpts,
+      now,
+      maxNewAdmissions: 6,
+      holdAllIncumbents: false,
+    });
+    assert.ok(
+      arbiter.selectedKeys.size <= capacity,
+      `step ${step}: strict density cap (${arbiter.selectedKeys.size} <= ${capacity})`,
+    );
+    assert.ok(
+      arbiter.selectedKeys.has('emerg-0'),
+      `step ${step}: emergency incumbent must never be displaced`,
+    );
+  }
+  assert.equal(
+    Array.from(arbiter.selectedKeys).filter((k) => spotKeys.has(k)).length,
+    capacity - 1,
+    'after settling at rest, 19/20 slots belong to spotlight matches alongside the 1 emergency',
+  );
+
+  // Settle-ramp multi-layer collision guard: when spotlight challengers collide and
+  // cannot be placed while another layer competes for finite `maxNewAdmissions`, no
+  // ordinary incumbent may be dropped without a spotlight replacement in the same solve.
+  const multiArbiter = new LabelArbiter();
+  const baseFlights = [
+    makeCand('A-ord-0', 100, 100, 50, false, 'flights'),
+    makeCand('A-ord-1', 250, 100, 50, false, 'flights'),
+    makeCand('A-ord-2', 400, 100, 50, false, 'flights'),
+    makeCand('A-ord-3', 550, 100, 50, false, 'flights'),
+  ];
+  const baseVessels = [makeCand('B-ord-0', 100, 300, 50, false, 'vessels')];
+  multiArbiter.solve([...baseFlights, ...baseVessels], {
+    capacity: 8,
+    maxNewAdmissions: 8,
+    preserveIncumbents: true,
+    holdAllIncumbents: false,
+    spread: 'radial',
+    incumbentOverlap: 'yield',
+    now: 2000,
+  });
+  const beforeMulti = new Set(multiArbiter.selectedKeys);
+  assert.equal(beforeMulti.size, 5);
+
+  // Two spotlight challengers that collide directly with A-ord-0 / A-ord-1 (cannot place),
+  // plus 3 new vessel challengers competing for finite maxNewAdmissions = 2.
+  const collidingSpots = [
+    makeCand('A-spot-0', 100, 100, 125, true, 'flights'),
+    makeCand('A-spot-1', 250, 100, 125, true, 'flights'),
+  ];
+  const newVessels = [
+    makeCand('B-new-1', 250, 300, 50, false, 'vessels'),
+    makeCand('B-new-2', 400, 300, 50, false, 'vessels'),
+    makeCand('B-new-3', 550, 300, 50, false, 'vessels'),
+  ];
+  multiArbiter.solve(
+    [...baseFlights, ...collidingSpots, ...baseVessels, ...newVessels],
+    {
+      capacity: 8,
+      maxNewAdmissions: 2,
+      preserveIncumbents: true,
+      holdAllIncumbents: false,
+      spread: 'radial',
+      incumbentOverlap: 'yield',
+      now: 2250,
+    },
+  );
+  for (const key of beforeMulti) {
+    assert.ok(
+      multiArbiter.selectedKeys.has(key),
+      `unplaced colliding spotlight must never evict incumbent ${key}`,
+    );
+  }
+
+  // Cross-layer protection guard: a spotlight challenger in an earlier-visited
+  // layer (`flights`) whose rect overlaps a later layer's (`vessels`) emergency,
+  // spotlight, or retained ordinary incumbent must NEVER evict that incumbent.
+  for (const [label, priority, isSpot] of [
+    ['emergency', 130, false],
+    ['spotlight', 125, true],
+    ['ordinary', 50, false],
+  ]) {
+    const crossArbiter = new LabelArbiter();
+    const vesselInc = makeCand(`V0-${label}`, 300, 300, priority, isSpot, 'vessels');
+    const flightInc = makeCand('F0', 100, 100, 50, false, 'flights');
+    crossArbiter.solve([flightInc, vesselInc], {
+      capacity: 8,
+      maxNewAdmissions: 8,
+      preserveIncumbents: true,
+      holdAllIncumbents: false,
+      spread: 'radial',
+      incumbentOverlap: 'yield',
+      now: 3000,
+    });
+    assert.ok(crossArbiter.selectedKeys.has(vesselInc.key));
+    const overlappingFlightSpot = makeCand('FS0', 300, 300, 125, true, 'flights');
+    crossArbiter.solve([flightInc, overlappingFlightSpot, vesselInc], {
+      capacity: 8,
+      maxNewAdmissions: 4,
+      preserveIncumbents: true,
+      holdAllIncumbents: false,
+      spread: 'radial',
+      incumbentOverlap: 'yield',
+      now: 3250,
+    });
+    assert.ok(
+      crossArbiter.selectedKeys.has(vesselInc.key),
+      `flights spotlight challenger must never evict later-layer ${label} incumbent`,
+    );
   }
 });
